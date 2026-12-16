@@ -2,7 +2,8 @@
 # Runs on pull requests targeting main and on pushes to main.
 # A successful push to main also saves dist/ as the github-pages artifact,
 # then "Release decision" reports whether a person must approve publishing.
-# Nothing is deployed, and no provider keys or model calls are used.
+# Only that job may send a UI-only diff to Claude (ANTHROPIC_API_KEY secret).
+# Nothing is deployed yet.
 name: Tariff Lab CI
 
 on:
@@ -76,7 +77,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      actions: read   # read the run history to find the last published commit
+      actions: read   # run history (last published commit) and the environment's reviewer rule
     outputs:
       decision: ${{ steps.decide.outputs.decision }}
       decided_by: ${{ steps.decide.outputs.decided_by }}
@@ -90,8 +91,29 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      # A "review" decision is published through the review-required
+      # environment, so stop the run unless it holds for a reviewer.
+      - name: Verify the reviewer rule
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python -m ci.environment_check
+
+      # Only this job needs the Claude SDK. If it cannot be installed,
+      # the AI review is unavailable and the decision falls back to review.
+      - name: Install the Claude SDK
+        continue-on-error: true
+        run: python -m pip install --disable-pip-version-check "anthropic>=1,<2"
+
+      # Only eligible UI-only diffs are sent to the model. Without the key,
+      # a person reviews.
       - name: Decide
         id: decide
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 -m ci.release_decision --candidate "$GITHUB_SHA"
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: python -m ci.release_decision --candidate "$GITHUB_SHA"

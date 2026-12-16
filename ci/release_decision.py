@@ -7,17 +7,18 @@ without a person?
    job was skipped or absent (test-only runs) are ignored. Without a
    trustworthy baseline, a person must review.
 2. AI review is allowed only when every change is in the three frontend
-   files (see ci/review_policy.py). Anything else needs a person.
-3. The decision, its reason and who made it (code or AI) go to the job
+   files (ci/review_policy.py). Anything else needs a person, whatever an
+   AI would say.
+3. Only then is the UI diff sent to Claude (ci/ai_review.py). Without
+   ANTHROPIC_API_KEY, or when the reply is unusable, a person must review.
+4. The decision, its reason and who made it (code or AI) go to the job
    outputs and the run summary.
 
 Usage, from the repository root:
-    python3 -m ci.release_decision [--candidate SHA] [--baseline SHA]
-                                   [--ai-answer auto|review]
+    python -m ci.release_decision [--candidate SHA] [--baseline SHA]
 
 Without --baseline the run history is read from the GitHub API, which
-needs GITHUB_TOKEN and GITHUB_REPOSITORY. --ai-answer simulates an AI
-review's answer; this script never calls a model.
+needs GITHUB_TOKEN and GITHUB_REPOSITORY.
 """
 import argparse
 import json
@@ -27,12 +28,12 @@ import sys
 import urllib.request
 from dataclasses import dataclass, field
 
-from ci.review_policy import needs_person, parse_name_status
+from ci.ai_review import MODEL, AiReviewError, anthropic_sender, review_diff
+from ci.review_policy import AI_REVIEWABLE, needs_person, parse_name_status
 
 PUBLISH_JOB = "Publish"      # the job that publishes the site; a later step adds it
 WORKFLOW_FILE = "release.yml"
 MAX_RUNS = 100               # how many successful main pushes to look back through
-AI_ANSWERS = ("auto", "review")
 
 
 @dataclass
@@ -58,6 +59,13 @@ def is_ancestor(repo, older, newer):
     result = subprocess.run(["git", "merge-base", "--is-ancestor", older, newer],
                             cwd=repo, capture_output=True)
     return result.returncode == 0
+
+
+def ui_diff(repo, baseline, candidate):
+    """The unified diff of the AI-reviewable files only: what the model may see."""
+    raw = git(repo, "diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M",
+              baseline, candidate, "--", *sorted(AI_REVIEWABLE))
+    return raw.decode("utf-8", "replace")
 
 
 def github_api(token, api_url="https://api.github.com"):
@@ -89,26 +97,23 @@ def find_baseline(get, repository, workflow=WORKFLOW_FILE, max_runs=MAX_RUNS):
     return None
 
 
-def decide_release(changes, ai_answer=None):
-    """Combine the path rule with an AI answer. Returns (decision, decided_by, reason)."""
+def code_rules(changes):
+    """Return why code requires a person, or None when the AI may decide."""
     if not changes:
-        return "review", "code", "Nothing changed since the last published commit."
+        return "Nothing changed since the last published commit, so a person must decide."
     person = needs_person(changes)
     if person:
         listed = "; ".join(f"{path} ({why})" for path, why in person.items())
-        return "review", "code", f"A person must review: {listed}."
-    if ai_answer is None:
-        return ("review", "code", "Only AI-reviewable frontend files changed, "
-                "but there is no AI answer yet, so a person must review.")
-    if ai_answer == "auto":
-        return "auto", "ai", "AI review approved a change to AI-reviewable frontend files only."
-    if ai_answer == "review":
-        return "review", "ai", "AI review asked for a person."
-    return "review", "code", f"The AI answer {ai_answer!r} is not 'auto' or 'review'."
+        return f"A person must review: {listed}."
+    return None
 
 
-def evaluate(repo, candidate, baseline, ai_answer=None, no_baseline_reason=None):
-    """Compare candidate with the published baseline and decide."""
+def evaluate(repo, candidate, baseline, send=None, no_baseline_reason=None):
+    """Compare candidate with the published baseline and decide.
+
+    send(system, messages) asks the model and returns its reply text; None
+    means no AI review is available (no key), so a person must review.
+    """
     if baseline is None:
         reason = no_baseline_reason or "No trustworthy baseline, so a person must review."
         return Decision("review", "code", reason, "", candidate)
@@ -121,27 +126,46 @@ def evaluate(repo, candidate, baseline, ai_answer=None, no_baseline_reason=None)
         return Decision("review", "code", f"The baseline {baseline} is not an ancestor of the "
                         "candidate (history was rewritten?), so a person must review.",
                         baseline, candidate)
+
     raw = git(repo, "diff", "--name-status", "-z", "-M", baseline, candidate)
     changes = parse_name_status(raw.decode("utf-8", "surrogateescape"))
-    decision, decided_by, reason = decide_release(changes, ai_answer)
-    return Decision(decision, decided_by, reason, baseline, candidate, changes)
+    decided = lambda decision, by, reason: Decision(decision, by, reason, baseline, candidate, changes)
+
+    blocked = code_rules(changes)
+    if blocked:
+        return decided("review", "code", blocked)
+    if send is None:
+        return decided("review", "code", "Only AI-reviewable frontend files changed, but AI review "
+                       "is not available (no ANTHROPIC_API_KEY), so a person must review.")
+    try:
+        decision, reason = review_diff(ui_diff(repo, baseline, candidate), send)
+    except AiReviewError as error:
+        return decided("review", "code", f"AI review gave no usable answer ({error}), "
+                       "so a person must review.")
+    except Exception as error:  # never let an AI failure release anything
+        return decided("review", "code", f"AI review failed unexpectedly ({type(error).__name__}), "
+                       "so a person must review.")
+    return decided(decision, "ai", f"AI review ({MODEL}): {reason}")
 
 
 def describe(letter, paths):
     return f"{letter} {' -> '.join(paths)}"
 
 
+def one_line(text):
+    """Collapse whitespace so untrusted text cannot add lines to job outputs."""
+    return " ".join(str(text).split())
+
+
 def report(result, baseline_url=""):
     """Print the decision, and write job outputs and the run summary when in Actions."""
     changed = [describe(letter, paths) for letter, paths in result.changes]
-    published = result.baseline or "none found"
-    print(f"Last published commit: {published}")
+    print(f"Last published commit: {result.baseline or 'none found'}")
     print(f"Candidate commit:      {result.candidate}")
     print("Changed paths:" + ("".join(f"\n  {line}" for line in changed) or " none"))
     print(f"Decision: {result.decision} (decided by {result.decided_by})")
     print(f"Reason: {result.reason}")
 
-    one_line = lambda text: " ".join(str(text).split())
     outputs = os.environ.get("GITHUB_OUTPUT")
     if outputs:
         with open(outputs, "a", encoding="utf-8", errors="backslashreplace") as out:
@@ -178,7 +202,6 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--candidate", default=os.environ.get("GITHUB_SHA", "HEAD"))
     parser.add_argument("--baseline", help="compare with this commit instead of reading the run history")
-    parser.add_argument("--ai-answer", choices=AI_ANSWERS, help="simulated AI review answer")
     parser.add_argument("--repo", default=".", help="path of the git checkout")
     args = parser.parse_args(argv)
 
@@ -207,7 +230,9 @@ def main(argv=None):
                 no_baseline_reason = (f"No trustworthy baseline: none of the last {MAX_RUNS} successful "
                                       f"pushes to main ran the {PUBLISH_JOB!r} job, so a person must review.")
 
-    result = evaluate(args.repo, candidate, baseline, args.ai_answer, no_baseline_reason)
+    api_key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    send = anthropic_sender(api_key) if api_key else None
+    result = evaluate(args.repo, candidate, baseline, send, no_baseline_reason)
     report(result, baseline_url)
     return 0
 
