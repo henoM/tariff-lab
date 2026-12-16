@@ -1,0 +1,88 @@
+# Test, build and publish the static site to GitHub Pages.
+# Runs on every push to main, or by hand from the Actions tab.
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# Least privilege by default; only the deploy job may write to Pages.
+permissions:
+  contents: read
+
+# One Pages deployment at a time; let a running one finish.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "20"
+
+      - name: Unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check frontend syntax
+        run: node --check frontend/app.js
+
+  build:
+    name: Build site
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Build static site
+        run: python app.py --build
+
+      - name: Check build output
+        run: |
+          test -f dist/index.html
+          test -f dist/api/plans.json
+          test ! -e dist/db
+          python - <<'EOF'
+          import json
+          plans = json.load(open("dist/api/plans.json", encoding="utf-8"))["plans"]
+          assert plans, "catalog is empty"
+          print(f"{len(plans)} plans in the published catalog")
+          EOF
+
+      - uses: actions/configure-pages@v6
+
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v5
