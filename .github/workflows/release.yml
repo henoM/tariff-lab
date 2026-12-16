@@ -1,6 +1,7 @@
 # Continuous integration: test and build every change to main.
 # Runs on pull requests targeting main and on pushes to main.
 # A successful push to main also saves dist/ as the github-pages artifact.
+# On pull requests, "Review policy" decides whether AI review is allowed.
 # It only reads the repository: no deploy, no secrets, no model calls.
 name: Tariff Lab CI
 
@@ -63,3 +64,43 @@ jobs:
         uses: actions/upload-pages-artifact@v5
         with:
           path: dist/
+
+  # AI review is allowed only when every change is in frontend/index.html,
+  # frontend/style.css or frontend/app.js. Anything else needs a person.
+  review-policy:
+    name: Review policy
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      ai_review: ${{ steps.decide.outputs.ai_review }}
+    steps:
+      # Run the base branch's copy of the policy, so a pull request
+      # cannot loosen the rule that decides its own review.
+      - name: Check out the base branch
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+
+      - name: Fetch the pull request commits
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: git fetch --no-tags origin "$HEAD_SHA"
+
+      # Renames list both the old and the new path; deletions are included.
+      - name: Decide who reviews
+        id: decide
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if [ ! -f ci/review_policy.py ]; then
+            echo "::notice::The base branch has no review policy yet, so a person must review."
+            echo "ai_review=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git diff --name-status -z -M "$BASE_SHA...$HEAD_SHA" | python3 ci/review_policy.py >> "$GITHUB_OUTPUT"
