@@ -1,5 +1,6 @@
 # Continuous integration: test and build every change to main.
 # Runs on pull requests targeting main and on pushes to main.
+# A successful push to main also saves dist/ as the github-pages artifact.
 # It only reads the repository: no deploy, no secrets, no model calls.
 name: Tariff Lab CI
 
@@ -39,3 +40,26 @@ jobs:
       # The server command (python3 app.py) is left out: it never exits.
       - name: Build static site
         run: python3 app.py --build
+
+      # Both files the site needs must exist, and nothing private may ship.
+      - name: Check build output
+        run: |
+          for file in dist/index.html dist/api/plans.json; do
+            test -s "$file" || { echo "::error::Missing or empty $file"; exit 1; }
+          done
+          unwanted=$(find dist \( -name '*.py' -o -name '*.sql' -o -name '*.sqlite*' \
+            -o -name 'test_*' -o -name 'tests' -o -name '.env*' -o -name '*.pem' -o -name '*.key' \) -print)
+          if [ -n "$unwanted" ]; then
+            echo "::error::dist/ contains files that must not be published:"
+            echo "$unwanted"
+            exit 1
+          fi
+          echo "Bundle contents:"
+          find dist -type f | sort
+
+      # Save the site bundle for a later deploy job. Deployment stays disabled.
+      - name: Upload Pages artifact
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: dist/
