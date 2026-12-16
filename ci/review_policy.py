@@ -1,18 +1,12 @@
-"""Decide whether a pull request may get AI review or needs a person.
+"""Path rule: may AI review a change, or does it need a person?
 
 AI review is allowed only when every changed path is one of the three
 frontend files below. Any other path (api/, db/, tests/, the workflow,
-this script) needs a person. Both sides of a rename or copy count, and
+these scripts) needs a person. Both sides of a rename or copy count, and
 deleted files count too.
 
-Usage in CI:
-    git diff --name-status -z -M BASE...HEAD | python3 ci/review_policy.py
-
-Prints "ai_review=true" or "ai_review=false" on stdout, ready for
-$GITHUB_OUTPUT, and the reasons on stderr.
+The input is the output of `git diff --name-status -z -M OLD NEW`.
 """
-import os
-import sys
 
 AI_REVIEWABLE = frozenset({
     "frontend/index.html",
@@ -49,11 +43,10 @@ def parse_name_status(raw):
     return changes
 
 
-def decide(raw):
-    """Return (ai_review_allowed, {path: reason}) for the paths that need a person."""
-    changes = parse_name_status(raw)
+def needs_person(changes):
+    """Return {path: reason} for every path that needs a person."""
     if not changes:
-        return False, {"(none)": "no changed files"}
+        return {"(none)": "no changed files"}
     person = {}
     for letter, paths in changes:
         for path in paths:
@@ -61,32 +54,10 @@ def decide(raw):
                 person.setdefault(path, f"change type {letter}")
             elif path not in AI_REVIEWABLE:
                 person.setdefault(path, "outside the AI-reviewable frontend files")
+    return person
+
+
+def decide(raw):
+    """Return (ai_review_allowed, {path: reason}) for a raw -z diff."""
+    person = needs_person(parse_name_status(raw))
     return not person, person
-
-
-def main():
-    raw = sys.stdin.buffer.read().decode("utf-8", "surrogateescape")
-    try:
-        allowed, person = decide(raw)
-    except ValueError as error:
-        print(f"Cannot read the diff: {error}", file=sys.stderr)
-        return 2
-
-    if allowed:
-        lines = ["AI review allowed: every change is in the frontend files."]
-    else:
-        lines = ["A person must review. Paths outside the AI-reviewable files:"]
-        lines += [f"- {path} ({reason})" for path, reason in person.items()]
-    print("\n".join(lines), file=sys.stderr)
-
-    summary = os.environ.get("GITHUB_STEP_SUMMARY")
-    if summary:
-        with open(summary, "a", encoding="utf-8", errors="backslashreplace") as out:
-            out.write("### Review policy\n\n" + "\n".join(lines) + "\n")
-
-    print(f"ai_review={'true' if allowed else 'false'}")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())

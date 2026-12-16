@@ -1,8 +1,8 @@
 # Continuous integration: test and build every change to main.
 # Runs on pull requests targeting main and on pushes to main.
-# A successful push to main also saves dist/ as the github-pages artifact.
-# On pull requests, "Review policy" decides whether AI review is allowed.
-# It only reads the repository: no deploy, no secrets, no model calls.
+# A successful push to main also saves dist/ as the github-pages artifact,
+# then "Release decision" reports whether a person must approve publishing.
+# Nothing is deployed, and no provider keys or model calls are used.
 name: Tariff Lab CI
 
 on:
@@ -65,42 +65,33 @@ jobs:
         with:
           path: dist/
 
-  # AI review is allowed only when every change is in frontend/index.html,
-  # frontend/style.css or frontend/app.js. Anything else needs a person.
-  review-policy:
-    name: Review policy
-    if: github.event_name == 'pull_request'
+  # Compare this commit with the last published one and decide whether it
+  # may be published without a person (ci/release_decision.py). For now it
+  # only reports the decision: nothing is published.
+  release-decision:
+    name: Release decision
+    needs: test-and-build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
+      actions: read   # read the run history to find the last published commit
     outputs:
-      ai_review: ${{ steps.decide.outputs.ai_review }}
+      decision: ${{ steps.decide.outputs.decision }}
+      decided_by: ${{ steps.decide.outputs.decided_by }}
+      reason: ${{ steps.decide.outputs.reason }}
+      baseline: ${{ steps.decide.outputs.baseline }}
+      candidate: ${{ steps.decide.outputs.candidate }}
     steps:
-      # Run the base branch's copy of the policy, so a pull request
-      # cannot loosen the rule that decides its own review.
-      - name: Check out the base branch
+      - name: Check out the full history
         uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Fetch the pull request commits
-        env:
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: git fetch --no-tags origin "$HEAD_SHA"
-
-      # Renames list both the old and the new path; deletions are included.
-      - name: Decide who reviews
+      - name: Decide
         id: decide
-        shell: bash
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          if [ ! -f ci/review_policy.py ]; then
-            echo "::notice::The base branch has no review policy yet, so a person must review."
-            echo "ai_review=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          git diff --name-status -z -M "$BASE_SHA...$HEAD_SHA" | python3 ci/review_policy.py >> "$GITHUB_OUTPUT"
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m ci.release_decision --candidate "$GITHUB_SHA"
