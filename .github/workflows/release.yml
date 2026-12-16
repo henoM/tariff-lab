@@ -1,9 +1,10 @@
-# Continuous integration: test and build every change to main.
+# Test and build every change to main; release pushes to main.
 # Runs on pull requests targeting main and on pushes to main.
 # A successful push to main also saves dist/ as the github-pages artifact,
-# then "Release decision" reports whether a person must approve publishing.
-# Only that job may send a UI-only diff to Claude (ANTHROPIC_API_KEY secret).
-# Nothing is deployed yet.
+# "Release decision" decides whether a person must approve it, and
+# "Publish catalog" deploys that artifact through the chosen environment.
+# Only the decision job may send a UI-only diff to Claude (ANTHROPIC_API_KEY
+# secret), and only the publish job may write to Pages.
 name: Tariff Lab CI
 
 on:
@@ -117,3 +118,57 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: python -m ci.release_decision --candidate "$GITHUB_SHA"
+
+  # Deploy the artifact tested and built in this run. The environment is one
+  # of two fixed names chosen from the validated decision, never from model
+  # text: "auto" -> github-pages (no reviewer); anything else ->
+  # review-required, which waits for a reviewer.
+  publish:
+    name: Publish catalog
+    needs: [test-and-build, release-decision]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read   # confirm the candidate is still the latest commit on main
+      pages: write
+      id-token: write
+    concurrency:       # one release at a time; a running one is never cancelled
+      group: publish-catalog
+      cancel-in-progress: false
+    environment:
+      name: ${{ needs.release-decision.outputs.decision == 'auto' && 'github-pages' || 'review-required' }}
+      url: ${{ steps.deployment.outputs.page_url }}
+    outputs:
+      page_url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Check out the candidate
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check the decision
+        env:
+          DECISION: ${{ needs.release-decision.outputs.decision }}
+          DECIDED_BY: ${{ needs.release-decision.outputs.decided_by }}
+        run: |
+          case "$DECISION" in
+            auto|review) echo "Decision: $DECISION (decided by $DECIDED_BY)" ;;
+            *) echo "::error::Unexpected decision '$DECISION'. Not publishing."; exit 1 ;;
+          esac
+
+      # Immediately before publishing: stop if a newer commit replaced this one.
+      - name: Confirm the candidate is still the latest on main
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -m ci.publish_guard
+
+      # Publishes the github-pages artifact uploaded by Test and build in this run.
+      - name: Publish to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v5
+
+      - name: Record the site URL
+        env:
+          PAGE_URL: ${{ steps.deployment.outputs.page_url }}
+        run: echo "Published $GITHUB_SHA to $PAGE_URL" | tee -a "$GITHUB_STEP_SUMMARY"

@@ -31,7 +31,7 @@ from dataclasses import dataclass, field
 from ci.ai_review import MODEL, AiReviewError, anthropic_sender, review_diff
 from ci.review_policy import AI_REVIEWABLE, needs_person, parse_name_status
 
-PUBLISH_JOB = "Publish"      # the job that publishes the site; a later step adds it
+PUBLISH_JOB = "Publish catalog"   # the name of the job that publishes the site
 WORKFLOW_FILE = "release.yml"
 MAX_RUNS = 100               # how many successful main pushes to look back through
 
@@ -193,7 +193,8 @@ def report(result, baseline_url=""):
             "",
         ]
         lines += [f"- `{cell(line)}`" for line in changed] or ["- none"]
-        lines += ["", "Nothing was published: this job only reports its decision."]
+        environment = "github-pages" if result.decision == "auto" else "review-required"
+        lines += ["", f"This job only decides. Publish catalog runs in the `{environment}` environment."]
         with open(summary, "a", encoding="utf-8", errors="backslashreplace") as out:
             out.write("\n".join(lines) + "\n")
 
